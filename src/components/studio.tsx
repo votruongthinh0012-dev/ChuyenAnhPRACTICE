@@ -32,10 +32,17 @@ export default function Studio() {
   }, []);
 
   useEffect(() => {
-    const update = () => { setRoute(routeFromHash()); setMenuOpen(false); window.scrollTo({ top: 0, behavior: "auto" }); };
-    update();
+    const update = () => {
+      setRoute(routeFromHash());
+      setMenuOpen(false);
+      window.scrollTo({ top: 0, behavior: "auto" });
+    };
+    const timer = window.setTimeout(update, 0);
     window.addEventListener("hashchange", update);
-    return () => window.removeEventListener("hashchange", update);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("hashchange", update);
+    };
   }, []);
 
   useEffect(() => {
@@ -44,11 +51,30 @@ export default function Studio() {
       const stored = JSON.parse(localStorage.getItem("ca-saved-words") ?? "[]") as string[];
       local = new Set(stored.filter((id) => !id.startsWith("colloc-")));
     } catch { /* Start with an empty local set. */ }
-    setSavedIds(local);
+    let cancelled = false;
+
     fetch("/api/progress", { headers: { "x-learner-id": getLearnerId() } })
-      .then((response) => response.ok ? response.json() as Promise<{ savedWordIds: string[] }> : Promise.reject())
-      .then((data) => setSavedIds(new Set([...local, ...data.savedWordIds.filter((id) => !id.startsWith("colloc-"))])))
-      .catch(() => { /* Local bookmarks remain available without the database. */ });
+      .then((response) =>
+        response.ok
+          ? (response.json() as Promise<{ savedWordIds: string[] }>)
+          : Promise.reject()
+      )
+      .then((data) => {
+        if (cancelled) return;
+        setSavedIds(
+          new Set([
+            ...local,
+            ...data.savedWordIds.filter((id) => !id.startsWith("colloc-")),
+          ])
+        );
+      })
+      .catch(() => {
+        /* Local bookmarks remain available without the database. */
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => { localStorage.setItem("ca-saved-words", JSON.stringify([...savedIds])); }, [savedIds]);

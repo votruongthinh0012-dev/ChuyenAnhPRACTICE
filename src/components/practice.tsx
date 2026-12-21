@@ -24,9 +24,24 @@ const sourceUrls: Record<string, string> = {
   bank2011: "https://docs.google.com/document/d/14D1pAxR5xkdv6bhaorzQRTJHUfrYT9Jx/edit",
 };
 
+function consumePreset(view: PracticeView): { source: string; category: string } {
+  if (typeof window === "undefined") return { source: "", category: "" };
+  try {
+    const key = `ca-preset-${view}`;
+    const raw = sessionStorage.getItem(key);
+    if (!raw) return { source: "", category: "" };
+    sessionStorage.removeItem(key);
+    const parsed = JSON.parse(raw) as Record<string, string>;
+    return { source: parsed.source ?? "", category: parsed.category ?? "" };
+  } catch {
+    return { source: "", category: "" };
+  }
+}
+
 export default function Practice({ view, notify }: { view: PracticeView; notify: (text: string) => void }) {
   const [source, setSource] = useState("");
   const [category, setCategory] = useState("");
+  const [presetReady, setPresetReady] = useState(false);
   const [topic, setTopic] = useState("");
   const [item, setItem] = useState<StudyItem | null>(null);
   const [facets, setFacets] = useState<Facets | null>(null);
@@ -36,7 +51,11 @@ export default function Practice({ view, notify }: { view: PracticeView; notify:
   const [selected, setSelected] = useState<number | null>(null);
   const [status, setStatus] = useState<Status>("idle");
   const [validation, setValidation] = useState("");
-  const [target, setTarget] = useState(10);
+  const [target, setTarget] = useState<number>(() => {
+    if (typeof window === "undefined") return 10;
+    const savedTarget = Number(window.localStorage.getItem("ca-session-target"));
+    return [5, 10, 20].includes(savedTarget) ? savedTarget : 10;
+  });
   const [count, setCount] = useState(0);
   const [score, setScore] = useState(0);
   const [mistakes, setMistakes] = useState<Mistake[]>([]);
@@ -46,18 +65,38 @@ export default function Practice({ view, notify }: { view: PracticeView; notify:
   const [timeLeft, setTimeLeft] = useState(60);
   const [contextExpanded, setContextExpanded] = useState(false);
   const recentRef = useRef<string[]>([]);
-  const startedAtRef = useRef(Date.now());
+  const startedAtRef = useRef(0);
   const inputRef = useRef<HTMLInputElement | HTMLTextAreaElement | null>(null);
   const skipRef = useRef<() => void>(() => undefined);
 
   useEffect(() => {
-    try {
-      const preset = JSON.parse(sessionStorage.getItem(`ca-preset-${view}`) ?? "{}") as Record<string, string>;
+    const preset = consumePreset(view);
+    const timer = window.setTimeout(() => {
       if (preset.source) setSource(preset.source);
       if (preset.category) setCategory(preset.category);
-      sessionStorage.removeItem(`ca-preset-${view}`);
-    } catch { /* Ignore invalid local preset. */ }
+      setPresetReady(true);
+    }, 0);
+    return () => window.clearTimeout(timer);
   }, [view]);
+
+  const resetSession = useCallback(() => {
+    setCount(0);
+    setScore(0);
+    setMistakes([]);
+    setSummary(false);
+    recentRef.current = [];
+  }, []);
+
+  const fetchQuestion = useCallback(async (signal?: AbortSignal) => {
+    const params = new URLSearchParams({ view, random: "1", exclude: recentRef.current.join(",") });
+    if (source) params.set("source", source);
+    if (category) params.set("category", category);
+    if (topic) params.set("topic", topic);
+    const response = await fetch(`/api/study?${params.toString()}`, { cache: "no-store", signal });
+    const result = (await response.json()) as { item?: StudyItem; total?: number; facets?: Facets; error?: string };
+    if (!response.ok || !result.item) throw new Error(result.error ?? "Không có câu phù hợp.");
+    return result as { item: StudyItem; total?: number; facets?: Facets };
+  }, [view, source, category, topic]);
 
   const loadQuestion = useCallback(async () => {
     setLoading(true);
@@ -66,14 +105,8 @@ export default function Practice({ view, notify }: { view: PracticeView; notify:
     setSelected(null);
     setValidation("");
     setContextExpanded(false);
-    const params = new URLSearchParams({ view, random: "1", exclude: recentRef.current.join(",") });
-    if (source) params.set("source", source);
-    if (category) params.set("category", category);
-    if (topic) params.set("topic", topic);
     try {
-      const response = await fetch(`/api/study?${params.toString()}`, { cache: "no-store" });
-      const result = (await response.json()) as { item?: StudyItem; total?: number; facets?: Facets; error?: string };
-      if (!response.ok || !result.item) throw new Error(result.error ?? "Không có câu phù hợp.");
+      const result = await fetchQuestion();
       setItem(result.item);
       setTotal(result.total ?? 0);
       if (result.facets) setFacets(result.facets);
@@ -83,23 +116,53 @@ export default function Practice({ view, notify }: { view: PracticeView; notify:
     } catch (error) {
       setItem(null);
       notify(error instanceof Error ? error.message : "Không tải được câu hỏi.");
-    } finally { setLoading(false); }
-  }, [view, source, category, topic, notify]);
+    } finally {
+      setLoading(false);
+    }
+  }, [fetchQuestion, notify]);
 
-  const resetSession = useCallback(() => {
-    setCount(0); setScore(0); setMistakes([]); setSummary(false); recentRef.current = [];
-  }, []);
-
-  useEffect(() => { resetSession(); void loadQuestion(); }, [resetSession, loadQuestion]);
   useEffect(() => {
-    const savedTarget = Number(localStorage.getItem("ca-session-target"));
-    if ([5, 10, 20].includes(savedTarget)) setTarget(savedTarget);
-  }, []);
-  useEffect(() => { localStorage.setItem("ca-session-target", String(target)); }, [target]);
+    if (!presetReady) return;
+    const controller = new AbortController();
+    let active = true;
+
+    fetchQuestion(controller.signal)
+      .then((result) => {
+        if (!active) return;
+        setItem(result.item);
+        setTotal(result.total ?? 0);
+        if (result.facets) setFacets(result.facets);
+        setStatus("idle");
+        setInput("");
+        setSelected(null);
+        setValidation("");
+        setContextExpanded(false);
+        recentRef.current = [...recentRef.current.slice(-15), result.item.id];
+        startedAtRef.current = Date.now();
+        window.setTimeout(() => inputRef.current?.focus(), 80);
+      })
+      .catch((error: unknown) => {
+        if (!active || (error instanceof Error && error.name === "AbortError")) return;
+        setItem(null);
+        notify(error instanceof Error ? error.message : "Không tải được câu hỏi.");
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [presetReady, fetchQuestion, notify]);
+
+  useEffect(() => {
+    window.localStorage.setItem("ca-session-target", String(target));
+  }, [target]);
 
   const record = useCallback(async (correct: boolean, skipped: boolean) => {
     if (!item) return;
-    const seconds = Math.round((Date.now() - startedAtRef.current) / 1000);
+    const seconds = startedAtRef.current ? Math.round((Date.now() - startedAtRef.current) / 1000) : 0;
     setCount((value) => value + 1);
     if (correct) setScore((value) => value + 1);
     else setMistakes((value) => [...value, { item, input: input || "—" }]);
@@ -124,13 +187,19 @@ export default function Practice({ view, notify }: { view: PracticeView; notify:
     void record(false, true);
   }, [item, status, record]);
 
-  skipRef.current = skip;
   useEffect(() => {
-    setTimeLeft(timeLimit);
+    skipRef.current = skip;
+  }, [skip]);
+
+  useEffect(() => {
     if (!timerOn || !item || status !== "idle" || summary) return;
     const interval = window.setInterval(() => {
       setTimeLeft((value) => {
-        if (value <= 1) { window.clearInterval(interval); window.setTimeout(() => skipRef.current(), 0); return 0; }
+        if (value <= 1) {
+          window.clearInterval(interval);
+          window.setTimeout(() => skipRef.current(), 0);
+          return 0;
+        }
         return value - 1;
       });
     }, 1000);
@@ -199,7 +268,7 @@ export default function Practice({ view, notify }: { view: PracticeView; notify:
 
           <aside className="grid gap-4 lg:sticky lg:top-24">
             <div className="card bg-[#171a2c] p-6 text-white"><div className="flex items-center justify-between"><span className="eyebrow text-white/45">Phiên hiện tại</span><Target size={18} className="text-[#dfff68]" /></div><div className="mt-5 flex items-end gap-2"><span className="font-display text-5xl">{score}</span><span className="pb-1 text-sm text-white/45">đúng / {count} đã làm</span></div><div className="mt-5 h-2 overflow-hidden rounded-full bg-white/10"><div className="h-full rounded-full bg-[#dfff68] transition-all duration-500" style={{ width: `${Math.min(100, (count / target) * 100)}%` }} /></div><div className="mt-3 flex justify-between text-[10px] text-white/45"><span>Mục tiêu {target} câu</span><span>{Math.round((count / target) * 100)}%</span></div><select className="mt-5 w-full rounded-xl border border-white/10 bg-white/10 p-2 text-xs" value={target} onChange={(event) => { setTarget(Number(event.target.value)); setCount(0); setScore(0); setMistakes([]); }}><option className="text-black" value={5}>5 câu / phiên</option><option className="text-black" value={10}>10 câu / phiên</option><option className="text-black" value={20}>20 câu / phiên</option></select></div>
-            <div className="card p-5"><div className="flex items-center justify-between"><div className="flex items-center gap-2 text-xs font-bold"><Clock3 size={16} /> Bấm giờ</div><button role="switch" aria-checked={timerOn} onClick={() => setTimerOn(!timerOn)} className={classNames("relative h-6 w-11 rounded-full transition-colors", timerOn ? "bg-[#6f5ce7]" : "bg-black/15")}><span className={classNames("absolute top-1 h-4 w-4 rounded-full bg-white transition-all", timerOn ? "left-6" : "left-1")} /></button></div>{timerOn && <div className="mt-4"><div className="flex items-end justify-between"><span className={classNames("font-mono text-3xl", timeLeft <= 10 && "text-[#bd4c4c]")}>00:{String(timeLeft).padStart(2, "0")}</span><select className="select min-h-8 py-0" value={timeLimit} onChange={(event) => setTimeLimit(Number(event.target.value))}><option value={30}>30 giây</option><option value={60}>60 giây</option><option value={90}>90 giây</option></select></div><div className="mt-3 h-1.5 rounded-full bg-black/[.07]"><div className={classNames("h-full rounded-full transition-all", timeLeft <= 10 ? "bg-[#bd4c4c]" : "bg-[#6f5ce7]")} style={{ width: `${(timeLeft / timeLimit) * 100}%` }} /></div></div>}<p className="mt-3 text-[11px] leading-5 text-black/45">Hết giờ sẽ ghi lượt bỏ qua và mở giải thích, không khóa bài học.</p></div>
+            <div className="card p-5"><div className="flex items-center justify-between"><div className="flex items-center gap-2 text-xs font-bold"><Clock3 size={16} /> Bấm giờ</div><button role="switch" aria-checked={timerOn} onClick={() => { const nextOn = !timerOn; setTimerOn(nextOn); if (nextOn) setTimeLeft(timeLimit); }} className={classNames("relative h-6 w-11 rounded-full transition-colors", timerOn ? "bg-[#6f5ce7]" : "bg-black/15")}><span className={classNames("absolute top-1 h-4 w-4 rounded-full bg-white transition-all", timerOn ? "left-6" : "left-1")} /></button></div>{timerOn && <div className="mt-4"><div className="flex items-end justify-between"><span className={classNames("font-mono text-3xl", timeLeft <= 10 && "text-[#bd4c4c]")}>00:{String(timeLeft).padStart(2, "0")}</span><select className="select min-h-8 py-0" value={timeLimit} onChange={(event) => { const nextLimit = Number(event.target.value); setTimeLimit(nextLimit); setTimeLeft(nextLimit); }}><option value={30}>30 giây</option><option value={60}>60 giây</option><option value={90}>90 giây</option></select></div><div className="mt-3 h-1.5 rounded-full bg-black/[.07]"><div className={classNames("h-full rounded-full transition-all", timeLeft <= 10 ? "bg-[#bd4c4c]" : "bg-[#6f5ce7]")} style={{ width: `${(timeLeft / timeLimit) * 100}%` }} /></div></div>}<p className="mt-3 text-[11px] leading-5 text-black/45">Hết giờ sẽ ghi lượt bỏ qua và mở giải thích, không khóa bài học.</p></div>
             <div className="card p-5"><div className="flex items-center gap-2 text-xs font-bold"><Lightbulb size={16} className="text-[#6f5ce7]" /> Cách chấm</div><p className="mt-3 text-[11px] leading-5 text-black/50">Không phân biệt hoa thường; chuẩn hóa dấu nháy và khoảng trắng. Rewrite chấp nhận các phương án được answer key ghi bằng dấu /.</p></div>
           </aside>
         </div>

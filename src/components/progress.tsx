@@ -29,7 +29,34 @@ export default function Progress({ navigate, savedCount, notify }: { navigate: N
     } catch { setError(true); }
     finally { setLoading(false); }
   }, []);
-  useEffect(() => { void load(); }, [load]);
+
+  useEffect(() => {
+    let cancelled = false;
+
+    async function fetchProgress() {
+      try {
+        const res = await fetch("/api/progress", {
+          headers: { "x-learner-id": getLearnerId() },
+          cache: "no-store",
+        });
+        if (!res.ok) throw new Error();
+        const json = (await res.json()) as ProgressData;
+        if (!cancelled) {
+          setData(json);
+          setError(false);
+        }
+      } catch {
+        if (!cancelled) setError(true);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    }
+
+    void fetchProgress();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   const changeGoal = async (goal: number) => {
     try { await postProgress({ action: "goal", dailyGoal: goal }); setData((value) => value ? { ...value, dailyGoal: goal } : value); notify(`Đã đặt mục tiêu ${goal} câu mỗi ngày.`); }
